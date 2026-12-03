@@ -1,0 +1,4 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+piper-tts>=1.2.0,<2.0.0
+num2words==0.5.14
