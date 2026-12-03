@@ -1,4 +1,3 @@
-import asyncio
 import gc
 import io
 import os
@@ -8,7 +7,6 @@ import threading
 import wave
 from pathlib import Path
 
-import edge_tts
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import Response
 from num2words import num2words
@@ -16,9 +14,7 @@ from piper import PiperVoice
 from pydantic import BaseModel, Field
 
 VOICES_DIR = Path(os.environ.get("VOICES_DIR", "/app/voices"))
-MAX_TEXT_LEN = 80000
-EDGE_CHUNK_LEN = 2800
-PIPER_FALLBACK_MAX = 1200
+MAX_TEXT_LEN = 20000
 SPEAKERS = {"dmitri", "irina"}
 VOICE_ALIAS = {
     "aidar": "dmitri",
@@ -29,15 +25,13 @@ VOICE_ALIAS = {
     "kseniya": "irina",
     "ru-RU-SvetlanaNeural": "irina",
 }
-EDGE_VOICES = {
-    "dmitri": "ru-RU-DmitryNeural",
-    "irina": "ru-RU-SvetlanaNeural",
-}
 
 API_SECRET = os.environ.get("TTS_API_SECRET", "").strip()
 
-app = FastAPI(title="Bublikoteka TTS", version="1.1.0")
+app = FastAPI(title="Bublikoteka Piper TTS", version="1.2.0")
 
+# На бесплатном тарифе Render доступно 512 МБ RAM, поэтому держим в памяти
+# только один активный голос и защищаем синтез блокировкой.
 _lock = threading.Lock()
 _loaded_name: str | None = None
 _loaded_voice: PiperVoice | None = None
@@ -104,70 +98,21 @@ def replace_latin(m: re.Match) -> str:
     return "".join(LATIN_TRANSLIT.get(ch, "") for ch in word)
 
 
-def prepare_for_edge(raw: str) -> str:
+def prepare_for_piper(raw: str) -> str:
     t = raw.replace("\r\n", "\n").replace("\r", "\n")
+    t = t.replace("—", ", ").replace("–", ", ").replace("…", "...")
+    t = re.sub(r"[«»\"“”„]", "", t)
     t = re.sub(r"\bЖИРТРЕСТ\b", "Жиртрест", t)
     t = re.sub(r"\bЖТ\b", "Жэ Тэ", t)
     t = re.sub(r"\bАУ\b", "А У", t)
     t = re.sub(r"\bООС\b", "О О С", t)
     t = re.sub(r"\bПОВ\b", "П О В", t)
-    t = re.sub(r"[ \t]+", " ", t)
-    t = re.sub(r"\n{3,}", "\n\n", t)
-    return t.strip()
-
-
-def prepare_for_piper(raw: str) -> str:
-    t = prepare_for_edge(raw)
-    t = t.replace("—", ", ").replace("–", ", ").replace("…", "...")
-    t = re.sub(r"[«»\"“”„]", "", t)
     t = re.sub(r"\b\d+\b", replace_numbers, t)
     t = re.sub(r"[A-Za-z]+", replace_latin, t)
     t = re.sub(r"[^А-Яа-яЁё0-9\s.,!?;:\-\n]", " ", t)
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
-
-
-def split_chunks(text: str, limit: int = EDGE_CHUNK_LEN) -> list[str]:
-    chunks: list[str] = []
-    rest = text.strip()
-    while len(rest) > limit:
-        cut = max(
-            rest.rfind("\n\n", 0, limit),
-            rest.rfind(". ", 0, limit),
-            rest.rfind("! ", 0, limit),
-            rest.rfind("? ", 0, limit),
-            rest.rfind(" ", 0, limit),
-        )
-        if cut <= limit * 0.3:
-            cut = limit
-        else:
-            cut += 1
-        part = rest[:cut].strip()
-        if part:
-            chunks.append(part)
-        rest = rest[cut:].strip()
-    if rest:
-        chunks.append(rest)
-    return chunks
-
-
-async def synthesize_edge_mp3(text: str, speaker: str) -> bytes:
-    voice_name = EDGE_VOICES[speaker]
-    chunks = split_chunks(text, EDGE_CHUNK_LEN)
-    parts: list[bytes] = []
-    for chunk in chunks:
-        comm = edge_tts.Communicate(chunk, voice_name)
-        buf = bytearray()
-        async def _collect():
-            async for item in comm.stream():
-                if item.get("type") == "audio" and item.get("data"):
-                    buf.extend(item["data"])
-        await asyncio.wait_for(_collect(), timeout=25)
-        if not buf:
-            raise RuntimeError("Empty audio chunk from edge-tts")
-        parts.append(bytes(buf))
-    return b"".join(parts)
 
 
 def wav_to_mp3(wav_bytes: bytes) -> bytes:
@@ -208,11 +153,11 @@ def synthesize_piper_mp3(text: str, speaker: str) -> bytes:
 @app.get("/")
 def health():
     available = [s for s in sorted(SPEAKERS) if (VOICES_DIR / f"{s}.onnx").exists()]
-    return {"status": "ok", "engines": ["edge-tts", "piper"], "voices": available, "loaded_piper": _loaded_name}
+    return {"status": "ok", "engine": "piper", "voices": available, "loaded": _loaded_name}
 
 
 @app.post("/tts")
-async def tts(payload: TTSRequest, authorization: str | None = Header(default=None)):
+def tts(payload: TTSRequest, authorization: str | None = Header(default=None)):
     if API_SECRET and authorization != f"Bearer {API_SECRET}":
         raise HTTPException(status_code=401, detail="Unauthorized")
 
@@ -220,19 +165,10 @@ async def tts(payload: TTSRequest, authorization: str | None = Header(default=No
     if speaker not in SPEAKERS:
         speaker = "dmitri"
 
-    edge_text = prepare_for_edge(payload.text)
-    if not edge_text:
-        raise HTTPException(status_code=400, detail="No speakable text")
-
     try:
-        mp3_bytes = await synthesize_edge_mp3(edge_text, speaker)
+        mp3_bytes = synthesize_piper_mp3(payload.text, speaker)
         return Response(content=mp3_bytes, media_type="audio/mpeg")
-    except Exception as edge_err:
-        print(f"edge-tts failed ({edge_err}), length={len(edge_text)}")
-        if len(edge_text) <= PIPER_FALLBACK_MAX:
-            try:
-                mp3_bytes = await asyncio.to_thread(synthesize_piper_mp3, payload.text, speaker)
-                return Response(content=mp3_bytes, media_type="audio/mpeg")
-            except Exception as piper_err:
-                raise HTTPException(status_code=502, detail=f"edge-tts: {edge_err}; piper: {piper_err}")
-        raise HTTPException(status_code=502, detail=f"edge-tts failed: {edge_err}")
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=str(err))
